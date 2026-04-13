@@ -62,7 +62,7 @@ Tool ini menarget subtitle **ASS/SSA** dan menulis ulang font di **dua tempat se
 Tidak perlu instalasi paket khusus. Cukup clone atau unduh script-nya:
 
 ```bash
-git clone https://github.com/your-username/mkv-ass-font-changer.git
+git clone https://github.com/lurma813/mkv-ass-font-changer.git
 cd mkv-ass-font-changer
 ```
 
