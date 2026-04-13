@@ -673,7 +673,7 @@ class MKVSubtitleFontChanger:
                 return False
     
     def process_batch(self, input_paths: List[Path], output_dir: Optional[Path] = None, 
-                      suffix: str = "_new_font", max_workers: int = 4) -> Tuple[int, int]:
+                      suffix: str = "", max_workers: int = 4) -> Tuple[int, int]:
         """
         Proses batch multiple file MKV.
         
@@ -866,8 +866,8 @@ Contoh penggunaan:
     
     parser.add_argument(
         '--suffix', '-s',
-        default='_new_font',
-        help='Suffix untuk nama file output (default: "_new_font")'
+        default='',
+        help='Suffix untuk nama file output (default: "")'
     )
     
     parser.add_argument(
