@@ -188,6 +188,7 @@ class MKVSubtitleFontChanger:
         """
         Mendapatkan informasi semua stream subtitle dari MKV.
         Returns list stream dengan indeks ABSOLUT dari ffprobe.
+        Semua tags asli disimpan utuh untuk ditulis ulang ke output.
         """
         cmd = [
             self.ffprobe_bin, '-v', 'quiet',
@@ -204,27 +205,30 @@ class MKVSubtitleFontChanger:
             return []
         
         subtitle_streams = []
-        
+        sub_counter = 0
+
         for stream in data.get('streams', []):
-            # Filter hanya subtitle streams
             if stream.get('codec_type') == 'subtitle':
                 codec = stream.get('codec_name', '').lower()
                 
-                # Proses subtitle ASS/SSA/SRT (SRT akan dikonversi ke ASS)
                 if codec in ('ass', 'ssa', 'subrip', 'srt', 'webvtt', 'mov_text'):
                     tags = stream.get('tags', {})
                     
-                    # Log untuk debugging
                     if self.verbose:
-                        self._log(f"  [DEBUG] Stream index={stream['index']}, codec={codec}, lang={tags.get('language', 'und')}")
+                        self._log(f"  [DEBUG] Stream index={stream['index']}, codec={codec}, "
+                                  f"lang={tags.get('language', 'und')}, title={tags.get('title', '')}")
                     
                     subtitle_streams.append({
-                        'index': stream['index'],  # INDEKS ABSOLUT dari semua stream
+                        'index': stream['index'],       # Indeks absolut dari semua stream
+                        'sub_index': sub_counter,       # Urutan subtitle saja (0, 1, 2, ...)
                         'codec': codec,
                         'language': tags.get('language', 'und'),
                         'title': tags.get('title', ''),
-                        'is_ass': codec in ('ass', 'ssa')
+                        'tags': dict(tags),             # Seluruh tags asli disimpan utuh
+                        'is_ass': codec in ('ass', 'ssa'),
+                        'disposition': stream.get('disposition', {}),
                     })
+                    sub_counter += 1
         
         return subtitle_streams
     
@@ -478,73 +482,97 @@ class MKVSubtitleFontChanger:
         
         return font_paths[0] if font_paths else None
     
-    def _embed_font_to_mkv(self, mkv_path: Path, output_path: Path, 
-                           font_name: str, subtitle_files: List[Path],
+    def _embed_font_to_mkv(self, mkv_path: Path, output_path: Path,
+                           font_name: str, subtitle_items: List[Dict],
                            other_attachments: List[Path]) -> bool:
         """
         Mux ulang MKV dengan subtitle yang sudah dimodifikasi dan font yang ditentukan.
+        Mempertahankan seluruh metadata: global, per-stream (video/audio/subtitle),
+        chapter, dan disposition.
+
+        Args:
+            subtitle_items: List dict berisi {'file': Path, 'stream': dict stream asli}
         """
         # Cari font (prioritas: file user > system)
         font_path = self._find_system_font(font_name)
-        
+
+        # --- Susun daftar input ---
+        # Input 0 = MKV asli
+        # Input 1..N = file .ass hasil modifikasi
+        # Input N+1.. = attachment non-font
+        subtitle_files = [item['file'] for item in subtitle_items]
+
         cmd = [self.ffmpeg_bin, '-i', str(mkv_path)]
-        
-        # Tambahkan subtitle yang sudah dimodifikasi
         for sub_file in subtitle_files:
             cmd.extend(['-i', str(sub_file)])
-        
-        # Tambahkan attachment lainnya
         for att_file in other_attachments:
             cmd.extend(['-i', str(att_file)])
-        
-        # Mapping
-        cmd.extend(['-map', '0:v'])  # Video
-        cmd.extend(['-map', '0:a'])  # Audio
-        cmd.extend(['-map_metadata', '0'])  # Global metadata
-        
-        # Cek dan map chapters jika ada
-        try:
-            probe_cmd = [self.ffprobe_bin, '-v', 'quiet', '-show_chapters', '-print_format', 'json', str(mkv_path)]
-            result = subprocess.run(probe_cmd, capture_output=True, text=True)
-            chapters_data = json.loads(result.stdout)
-            if chapters_data.get('chapters'):
-                cmd.extend(['-map', '0:c?'])
-        except:
-            pass
-        
-        # Subtitle baru (skip subtitle asli)
-        for i, sub_file in enumerate(subtitle_files, start=1):
-            cmd.extend(['-map', f'{i}:s'])
-            # Set metadata dari nama file (asumsi format: *_trackX_LANG.ass)
-            lang_match = re.search(r'_([a-z]{3})\.ass$', sub_file.name, re.I)
-            if lang_match:
-                cmd.extend([f'-metadata:s:s:{i-1}', f'language={lang_match.group(1)}'])
-        
-        # Attachment non-font dari original
+
+        # --- Mapping stream ---
+        cmd.extend(['-map', '0:v?'])   # Video (? = tidak error jika tidak ada)
+        cmd.extend(['-map', '0:a?'])   # Audio
+        # Subtitle: dari file .ass yang sudah dimodifikasi (bukan dari input 0)
+        for i in range(len(subtitle_files)):
+            cmd.extend(['-map', f'{i + 1}:s'])
+        # Attachment non-font dari MKV asli
         offset = 1 + len(subtitle_files)
-        for i, att_file in enumerate(other_attachments, start=offset):
-            cmd.extend(['-map', f'{i}'])
-        
-        # Attach font (dari file user atau system)
+        for i in range(len(other_attachments)):
+            cmd.extend(['-map', f'{offset + i}'])
+
+        # --- Metadata global (judul container, dll) ---
+        cmd.extend(['-map_metadata', '0'])
+
+        # --- Chapter (PERBAIKAN: -map_chapters bukan -map 0:c?) ---
+        cmd.extend(['-map_chapters', '0'])
+
+        # --- Metadata per-stream video & audio dari input asli ---
+        # Ini memastikan nama track, bahasa, dll tidak hilang
+        cmd.extend(['-map_metadata:s:v', '0:s:v'])
+        cmd.extend(['-map_metadata:s:a', '0:s:a'])
+
+        # --- Metadata subtitle: tulis ulang dari tags asli stream ---
+        for item in subtitle_items:
+            stream      = item['stream']
+            out_idx     = stream['sub_index']   # urutan output subtitle (0-based)
+            orig_tags   = stream.get('tags', {})
+
+            # Tulis semua tag asli kembali ke stream output
+            for key, val in orig_tags.items():
+                cmd.extend([f'-metadata:s:s:{out_idx}', f'{key}={val}'])
+
+            # Pastikan language & title ada meskipun tags asli kosong
+            if 'language' not in orig_tags and stream.get('language', 'und') != 'und':
+                cmd.extend([f'-metadata:s:s:{out_idx}', f"language={stream['language']}"])
+            if 'title' not in orig_tags and stream.get('title'):
+                cmd.extend([f'-metadata:s:s:{out_idx}', f"title={stream['title']}"])
+
+            # Disposition (forced, default, dll) — salin dari stream asli
+            disposition = stream.get('disposition', {})
+            active = [k for k, v in disposition.items() if v == 1]
+            if active:
+                cmd.extend([f'-disposition:s:s:{out_idx}', '+'.join(active)])
+
+            if self.verbose:
+                self._log(f"    [DEBUG] Sub track {out_idx}: tags={orig_tags}, "
+                          f"disposition={active}")
+
+        # --- Attach font baru ---
         if font_path and font_path.exists():
             cmd.extend(['-attach', str(font_path)])
-            
-            # Tentukan MIME type berdasarkan ekstensi
             ext = font_path.suffix.lower()
             mime_map = {
-                '.ttf': 'application/x-truetype-font',
-                '.ttc': 'application/x-truetype-collection',
-                '.otf': 'application/vnd.ms-opentype',
+                '.ttf':  'application/x-truetype-font',
+                '.ttc':  'application/x-truetype-collection',
+                '.otf':  'application/vnd.ms-opentype',
                 '.woff': 'application/font-woff',
-                '.woff2': 'font/woff2',
-                '.pfa': 'application/x-font',
-                '.pfb': 'application/x-font'
+                '.woff2':'font/woff2',
+                '.pfa':  'application/x-font',
+                '.pfb':  'application/x-font',
             }
             mime_type = mime_map.get(ext, 'application/x-font')
-            
-            cmd.extend([f'-metadata:s:t', f'mimetype={mime_type}'])
-            cmd.extend([f'-metadata:s:t', f'filename={font_path.name}'])
-            
+            cmd.extend(['-metadata:s:t', f'mimetype={mime_type}'])
+            cmd.extend(['-metadata:s:t', f'filename={font_path.name}'])
+
             if self.font_file:
                 self._log(f"  ✓ Font eksternal di-embed: {font_path.name}")
             else:
@@ -554,15 +582,15 @@ class MKVSubtitleFontChanger:
                 self._log(f"  ⚠ Font file tidak ditemukan: {self.font_file}", "WARN")
             else:
                 self._log(f"  ⚠ Font '{font_name}' tidak ditemukan di sistem. "
-                         "Subtitle akan menggunakan font default player.", "WARN")
-        
-        # Codec copy untuk semua stream
+                          "Subtitle akan menggunakan font default player.", "WARN")
+
+        # --- Codec copy & output ---
         cmd.extend(['-c', 'copy'])
         cmd.extend(['-y', str(output_path)])
-        
+
         if self.verbose:
-            self._log(f"  [DEBUG] Mux command: {' '.join(str(x) for x in cmd[:10])}...")
-        
+            self._log(f"  [DEBUG] Mux command: {' '.join(str(x) for x in cmd)}")
+
         try:
             subprocess.run(cmd, capture_output=not self.verbose, check=True)
             return True
@@ -585,7 +613,7 @@ class MKVSubtitleFontChanger:
         if output_path is None:
             output_dir = input_path.parent / 'output'
             output_dir.mkdir(parents=True, exist_ok=True)
-            output_path = output_dir / f"{input_path.stem}{input_path.suffix}"
+            output_path = output_dir / input_path.name   # Nama sama persis dengan input
         
         self._log(f"\n{'='*60}")
         self._log(f"Memproses: {input_path.name}")
@@ -646,26 +674,21 @@ class MKVSubtitleFontChanger:
             
             # 4. Modifikasi font di semua file .ass
             self._log(f"🔧 Mengubah font menjadi '{self.new_font}'...")
-            modified_files = []
-            
+
             for item in extracted_subs:
-                ass_file = item['file']
-                if self._modify_ass_font_comprehensive(ass_file):
-                    modified_files.append(ass_file)
-                else:
-                    # Jika gagal modifikasi, tetap gunakan file asli
-                    modified_files.append(ass_file)
-            
+                self._modify_ass_font_comprehensive(item['file'])
+                # Tetap gunakan file ini (berhasil dimodifikasi atau tidak)
+
             # 5. Ekstrak attachment non-font
             self._log("📎 Mengekstrak attachment non-font...")
             attach_dir = temp_path / 'attachments'
             other_attachments = self._extract_attachments(input_path, attach_dir)
-            
+
             # 6. Mux ulang MKV
             self._log("📦 Membuat MKV baru dengan subtitle modifikasi...")
-            
-            if self._embed_font_to_mkv(input_path, output_path, self.new_font, 
-                                       modified_files, other_attachments):
+
+            if self._embed_font_to_mkv(input_path, output_path, self.new_font,
+                                       extracted_subs, other_attachments):
                 self._log(f"✅ Berhasil: {output_path}")
                 return True
             else:
@@ -673,7 +696,7 @@ class MKVSubtitleFontChanger:
                 return False
     
     def process_batch(self, input_paths: List[Path], output_dir: Optional[Path] = None, 
-                      suffix: str = "", max_workers: int = 4) -> Tuple[int, int]:
+                      suffix: str = "_new_font", max_workers: int = 4) -> Tuple[int, int]:
         """
         Proses batch multiple file MKV.
         
@@ -709,11 +732,11 @@ class MKVSubtitleFontChanger:
             for input_path in valid_files:
                 if output_dir:
                     output_dir.mkdir(parents=True, exist_ok=True)
-                    output_path = output_dir / f"{input_path.stem}{suffix}.mkv"
+                    output_path = output_dir / input_path.name   # Nama sama persis
                 else:
                     default_out = input_path.parent / 'output'
                     default_out.mkdir(parents=True, exist_ok=True)
-                    output_path = default_out / f"{input_path.stem}{suffix}.mkv"
+                    output_path = default_out / input_path.name  # Nama sama persis
                 
                 future = executor.submit(self.process_single_file, input_path, output_path)
                 futures[future] = input_path
@@ -866,8 +889,8 @@ Contoh penggunaan:
     
     parser.add_argument(
         '--suffix', '-s',
-        default='',
-        help='Suffix untuk nama file output (default: "")'
+        default='_new_font',
+        help='Suffix untuk nama file output (default: "_new_font")'
     )
     
     parser.add_argument(
@@ -949,7 +972,7 @@ Contoh penggunaan:
         output_path = None
         if args.output_dir:
             args.output_dir.mkdir(parents=True, exist_ok=True)
-            output_path = args.output_dir / f"{input_files[0].stem}{args.suffix}.mkv"
+            output_path = args.output_dir / input_files[0].name   # Nama sama persis
         
         success = changer.process_single_file(input_files[0], output_path)
         if not success:
@@ -973,7 +996,7 @@ Contoh penggunaan:
                         target_dir = args.output_dir
                     
                     target_dir.mkdir(parents=True, exist_ok=True)
-                    output_path = target_dir / f"{input_file.stem}{args.suffix}.mkv"
+                    output_path = target_dir / input_file.name   # Nama sama persis
                     
                     future = executor.submit(changer.process_single_file, input_file, output_path)
                     futures[future] = input_file
